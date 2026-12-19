@@ -1,0 +1,84 @@
+# Keeps this fork of cloudflare/cloudflare-os current. Two branches:
+#   upstream  an exact copy of cloudflare/cloudflare-os main. Only this workflow moves it, and only
+#             forward, so every upstream commit ever pinned stays reachable from it.
+#   main      our own commits, rebased onto upstream whenever upstream moves.
+#
+# A rebase rewrites main's own commits, so before force-pushing main the old head is tagged
+# pre-sync/<time>-<sha>. That keeps commits an earlier deploy pinned fetchable for rollbacks.
+#
+# On a conflict nothing is pushed to main: the job fails, GitHub emails whoever last edited this
+# file's schedule, and the summary lists the conflicting files. Resolve it by hand:
+#   git fetch origin && git switch main && git rebase origin/upstream
+#   git tag pre-sync/manual-$(date -u +%Y%m%d) origin/main && git push origin --tags
+#   git push --force-with-lease origin main
+#
+# Pushing upstream's commits needs a token that may write workflow files, which GITHUB_TOKEN may
+# not: SYNC_TOKEN is a fine-grained token for this repository with Contents and Workflows
+# read/write.
+name: Sync upstream
+
+on:
+  schedule:
+    - cron: "17 10 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-upstream
+
+jobs:
+  sync:
+    if: github.repository == 'amcclosky/cloudflare-os'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ secrets.SYNC_TOKEN }}
+
+      - name: Sync upstream and rebase main
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch --no-tags https://github.com/cloudflare/cloudflare-os.git main
+          new_upstream=$(git rev-parse FETCH_HEAD)
+
+          # Fast-forward only: a plain push refuses anything else.
+          if git ls-remote --exit-code origin refs/heads/upstream >/dev/null; then
+            git fetch --no-tags origin upstream
+            if ! git merge-base --is-ancestor origin/upstream "$new_upstream"; then
+              echo "::error::upstream has commits cloudflare/cloudflare-os main does not. Only this workflow should move it."
+              exit 1
+            fi
+          fi
+          git push origin "$new_upstream:refs/heads/upstream"
+
+          old_main=$(git rev-parse origin/main)
+          if git merge-base --is-ancestor "$new_upstream" "$old_main"; then
+            echo "main already has upstream's ${new_upstream:0:9}." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          if ! git rebase "$new_upstream"; then
+            {
+              echo "### main conflicts with upstream ${new_upstream:0:9}"
+              echo "Nothing was pushed to main. Conflicting files:"
+              git diff --name-only --diff-filter=U | sed 's/^/- /'
+            } >> "$GITHUB_STEP_SUMMARY"
+            git rebase --abort
+            exit 1
+          fi
+
+          tag="pre-sync/$(date -u +%Y%m%d-%H%M%S)-${old_main:0:9}"
+          git tag "$tag" "$old_main"
+          git push origin "refs/tags/$tag"
+          git push --force-with-lease="main:$old_main" origin HEAD:main
+          {
+            echo "main rebased onto upstream ${new_upstream:0:9}: $(git rev-parse --short=9 HEAD)."
+            echo "Previous main kept as tag $tag."
+            git log --oneline "$new_upstream..HEAD" | sed 's/^/- /'
+          } >> "$GITHUB_STEP_SUMMARY"
