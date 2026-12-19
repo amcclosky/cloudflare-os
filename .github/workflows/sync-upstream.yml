@@ -11,6 +11,10 @@
 # request is open, this workflow moves its branch to each newer upstream, so there is never more
 # than one pending sync.
 #
+# Run by hand with force set, it opens the pull request even when main already has upstream: a
+# test of the token, the pull request and the review thread, which then checks and reports
+# without pushing or deploying.
+#
 # SYNC_TOKEN is a fine-grained token for this repository (Contents and Workflows read/write: the
 # upstream commits it pushes change workflow files, which GITHUB_TOKEN may not) and for
 # amcclosky/cloudflare-os-experiment (Contents and Pull requests read/write).
@@ -20,6 +24,11 @@ on:
   schedule:
     - cron: "17 10 * * *"
   workflow_dispatch:
+    inputs:
+      force:
+        description: Open a test pull request even when main already has upstream
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -42,6 +51,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.SYNC_TOKEN }}
           INSTALL: amcclosky/cloudflare-os-experiment
+          FORCE: ${{ inputs.force || false }}
         run: |
           set -euo pipefail
           git config --global user.name "github-actions[bot]"
@@ -60,12 +70,17 @@ jobs:
           fi
           git push origin "$new_upstream:refs/heads/upstream"
 
-          if git merge-base --is-ancestor "$new_upstream" origin/main; then
-            echo "main already has upstream's $short." >> "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
           count=$(git rev-list --count "origin/main..$new_upstream")
           commits=$(git log --oneline "origin/main..$new_upstream" | head -50 | sed 's/^/- /')
+          title="Upstream sync: $count new cloudflare-os commits to $short"
+          if [ "$count" = 0 ]; then
+            if [ "$FORCE" != true ]; then
+              echo "main already has upstream's $short." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            title="Upstream sync test: no new cloudflare-os commits (upstream $short)"
+            commits="A test run (force): the fork's main already has upstream $short. The review thread checks and reports, and pushes and deploys nothing."
+          fi
 
           # The install's branch is one commit on its main that pins the new upstream head. It is
           # replaced, not stacked, so the pull request always shows the newest upstream.
@@ -82,7 +97,7 @@ jobs:
             exit 0
           fi
           url=$(gh pr create -R "$INSTALL" --head upstream-sync --base main --label upstream-sync \
-            --title "Upstream sync: $count new cloudflare-os commits to $short" \
+            --title "$title" \
             --body "cloudflare/cloudflare-os main has $count commits that amcclosky/cloudflare-os main lacks. This branch pins the raw upstream head, without our fork's own commits, so the review has a diff to start from. An Amp thread reviews the commits: when they are low risk, it rebases the fork's main onto them, pins that on this repository's main, deploys and closes this pull request. Otherwise it comments here with what needs a decision. Do not merge this pull request.
 
           $commits")
