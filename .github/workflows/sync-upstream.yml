@@ -1,20 +1,19 @@
 # Keeps this fork of cloudflare/cloudflare-os current. Two branches:
 #   upstream  an exact copy of cloudflare/cloudflare-os main. Only this workflow moves it, and only
 #             forward, so every upstream commit ever pinned stays reachable from it.
-#   main      our own commits, rebased onto upstream whenever upstream moves.
+#   main      our own commits on top of upstream.
 #
-# A rebase rewrites main's own commits, so before force-pushing main the old head is tagged
-# pre-sync/<time>-<sha>. That keeps commits an earlier deploy pinned fetchable for rollbacks.
+# This workflow does not rebase main. When upstream has commits main lacks, it opens a pull request
+# in amcclosky/cloudflare-os-experiment, labelled upstream-sync, that pins the new upstream head.
+# Opening it starts an Amp thread (a pr-opened subscription in the CloudflareOS project), which
+# reviews the new commits. If they are low risk, the thread rebases main, pins the result and
+# deploys. Otherwise it leaves its findings on the pull request for a person. While that pull
+# request is open, this workflow moves its branch to each newer upstream, so there is never more
+# than one pending sync.
 #
-# On a conflict nothing is pushed to main: the job fails, GitHub emails whoever last edited this
-# file's schedule, and the summary lists the conflicting files. Resolve it by hand:
-#   git fetch origin && git switch main && git rebase origin/upstream
-#   git tag pre-sync/manual-$(date -u +%Y%m%d) origin/main && git push origin --tags
-#   git push --force-with-lease origin main
-#
-# Pushing upstream's commits needs a token that may write workflow files, which GITHUB_TOKEN may
-# not: SYNC_TOKEN is a fine-grained token for this repository with Contents and Workflows
-# read/write.
+# SYNC_TOKEN is a fine-grained token for this repository (Contents and Workflows read/write: the
+# upstream commits it pushes change workflow files, which GITHUB_TOKEN may not) and for
+# amcclosky/cloudflare-os-experiment (Contents and Pull requests read/write).
 name: Sync upstream
 
 on:
@@ -39,13 +38,17 @@ jobs:
           fetch-depth: 0
           token: ${{ secrets.SYNC_TOKEN }}
 
-      - name: Sync upstream and rebase main
+      - name: Fast-forward upstream and stage it for review
+        env:
+          GH_TOKEN: ${{ secrets.SYNC_TOKEN }}
+          INSTALL: amcclosky/cloudflare-os-experiment
         run: |
           set -euo pipefail
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git fetch --no-tags https://github.com/cloudflare/cloudflare-os.git main
           new_upstream=$(git rev-parse FETCH_HEAD)
+          short=${new_upstream:0:9}
 
           # Fast-forward only: a plain push refuses anything else.
           if git ls-remote --exit-code origin refs/heads/upstream >/dev/null; then
@@ -57,28 +60,30 @@ jobs:
           fi
           git push origin "$new_upstream:refs/heads/upstream"
 
-          old_main=$(git rev-parse origin/main)
-          if git merge-base --is-ancestor "$new_upstream" "$old_main"; then
-            echo "main already has upstream's ${new_upstream:0:9}." >> "$GITHUB_STEP_SUMMARY"
+          if git merge-base --is-ancestor "$new_upstream" origin/main; then
+            echo "main already has upstream's $short." >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
+          count=$(git rev-list --count "origin/main..$new_upstream")
+          commits=$(git log --oneline "origin/main..$new_upstream" | head -50 | sed 's/^/- /')
 
-          if ! git rebase "$new_upstream"; then
-            {
-              echo "### main conflicts with upstream ${new_upstream:0:9}"
-              echo "Nothing was pushed to main. Conflicting files:"
-              git diff --name-only --diff-filter=U | sed 's/^/- /'
-            } >> "$GITHUB_STEP_SUMMARY"
-            git rebase --abort
-            exit 1
+          # The install's branch is one commit on its main that pins the new upstream head. It is
+          # replaced, not stacked, so the pull request always shows the newest upstream.
+          git clone --quiet --depth 1 "https://x-access-token:${GH_TOKEN}@github.com/${INSTALL}.git" install
+          cd install
+          git switch --quiet -c upstream-sync
+          git update-index --cacheinfo "160000,$new_upstream,cloudflare-os"
+          git commit --quiet -m "Stage upstream cloudflare-os $short for review"
+          git push --quiet --force origin upstream-sync
+
+          open=$(gh pr list -R "$INSTALL" --head upstream-sync --state open --json url --jq '.[0].url // ""')
+          if [ -n "$open" ]; then
+            echo "Review pull request already open, now staging upstream $short: $open" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
           fi
+          url=$(gh pr create -R "$INSTALL" --head upstream-sync --base main --label upstream-sync \
+            --title "Upstream sync: $count new cloudflare-os commits to $short" \
+            --body "cloudflare/cloudflare-os main has $count commits that amcclosky/cloudflare-os main lacks. This branch pins the raw upstream head, without our fork's own commits, so the review has a diff to start from. An Amp thread reviews the commits: when they are low risk, it rebases the fork's main onto them, pins that on this repository's main, deploys and closes this pull request. Otherwise it comments here with what needs a decision. Do not merge this pull request.
 
-          tag="pre-sync/$(date -u +%Y%m%d-%H%M%S)-${old_main:0:9}"
-          git tag "$tag" "$old_main"
-          git push origin "refs/tags/$tag"
-          git push --force-with-lease="main:$old_main" origin HEAD:main
-          {
-            echo "main rebased onto upstream ${new_upstream:0:9}: $(git rev-parse --short=9 HEAD)."
-            echo "Previous main kept as tag $tag."
-            git log --oneline "$new_upstream..HEAD" | sed 's/^/- /'
-          } >> "$GITHUB_STEP_SUMMARY"
+          $commits")
+          echo "Opened $url for upstream $short." >> "$GITHUB_STEP_SUMMARY"
