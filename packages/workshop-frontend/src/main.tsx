@@ -199,6 +199,14 @@ function AppWithConnection() {
   useEffect(() => {
     const viewport = window.visualViewport;
     const updateHeight = () => {
+      // The body never scrolls, but Safari still scrolls the document to reveal a field the
+      // keyboard would cover. Where it honors `interactive-widget=resizes-content` (iOS 27.3+),
+      // it shrinks the layout viewport too and then reports the visual viewport short by the
+      // scrolled distance, so the app ends that far above the keyboard. Scroll back first. Only
+      // while the layout viewport is the visual one, so a pinch-zoomed pan is left alone.
+      if (viewport && window.scrollY !== 0 && Math.round(window.innerHeight) === Math.round(viewport.height)) {
+        window.scrollTo(0, 0);
+      }
       const height = viewport?.height ?? window.innerHeight;
       const top = viewport?.offsetTop ?? 0;
       document.documentElement.style.setProperty('--app-height', `${height}px`);
